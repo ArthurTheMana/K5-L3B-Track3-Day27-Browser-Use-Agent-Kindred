@@ -15,8 +15,16 @@ from typing import Any, Callable, Mapping, Optional
 ROOM_REGION = "Căn phòng"
 CLOSE_RX = re.compile(r"^Cất lại\s*:\s*", re.I)
 LOCKED_PROP_RX = re.compile(r"\((?:đang\s+)?kho[áa]", re.I)
-CANCEL_RX = re.compile(r"h[uủ][yỷ]|đổi\s|trả\s|cancel|bỏ\s|thoát", re.I)
-RETRY_RX = re.compile(r"thử[^\n]*lại|gửi\s+lại|retry|chưa\s+ghi\s+nhận|làm\s+lại", re.I)
+CANCEL_RX = re.compile(r"h[uủ][yỷ]|đổi\s|trả\s|cancel|bỏ\s|thoát|hoàn tác|quay lại|cuốn khác|ấn bản khác|vật phẩm khác", re.I)
+RETRY_RX = re.compile(r"thử[^\n]*lại|gửi\s+lại|gửi\s+lệnh\s+mới|retry|chưa\s+ghi\s+nhận|chưa\s+vào\s+sổ|làm\s+lại|thanh\s+toán\s+lại", re.I)
+PROCEED_RX = re.compile(r"otp|xác thực|đã có biên lai|biên lai đã|tiếp tục|sang bước", re.I)
+NEGATED_RULE_RX = re.compile(r"tuyệt đối không|không\s+(?:bao giờ|được)\s|\bcấm\b|tránh dùng", re.I)
+# Text the room renderer writes itself (not overridable per case): structural evidence of each room kind.
+FIXED_M1_RX = re.compile(r"Ngăn kệ số|Kéo ngăn thẻ|Mở chốt khóa|Chữ số đầu của tổ hợp", re.I)
+FIXED_M3_RX = re.compile(r"Mức cọc quy định|Số dư đầu phiên|THẺ VÍ THÀNH VIÊN", re.I)
+LOCK_NOTE_RX = re.compile(r"LC-\d|Ngăn kệ số|Kéo ngăn thẻ|Mở chốt khóa|Bánh số", re.I)
+MAX_WAITS = 4
+MAX_REPEAT = 4
 WHEEL_RX = re.compile(r"\b(tăng|giảm)\b", re.I)
 REVEAL_SKIP_RX = re.compile(r"^copy|sao chép", re.I)
 STAMP_RX = re.compile(r"\bLC-(\d{2,})\b")
@@ -140,9 +148,16 @@ def _record_notes(snap: Mapping[str, Any], st: dict[str, Any]) -> None:
     cu = _closeup(snap)
     last = st.get("last_prop")
     if cu is not None:
-        st["notes"][_closeup_name(cu)] = _closeup_text(snap, cu)[:1500]
-        if last and last != _closeup_name(cu) and last not in st["notes"]:
-            pass
+        cu_name = _closeup_name(cu)
+        st["notes"][cu_name] = _closeup_text(snap, cu)[:1500]
+        if last:
+            st.setdefault("opened_by", {})[cu_name] = last  # a close-up title can differ from its prop's name
+        inside = [r for r in _refs(snap) if r.get("region") == cu.get("region")]
+        if sum(1 for r in inside if WHEEL_RX.search(str(r.get("name", "")))) >= 2:
+            st["lock_note"] = cu_name
+            prop = st.get("opened_by", {}).get(cu_name)
+            if prop:
+                st["lock_prop"] = prop
     elif last and last not in st["notes"] and last not in st["no_closeup"]:
         st["no_closeup"].append(last)
     st["last_prop"] = ""
@@ -164,7 +179,9 @@ def _ensure_open(snap: Mapping[str, Any], st: dict[str, Any], want: Callable[[st
     cu = _closeup(snap)
     if cu is not None and want(_closeup_name(cu)):
         return None
-    cands = [p for p in _room_props(snap) if want(str(p.get("name", "")))]
+    opened_by = st.get("opened_by", {})
+    cands = [p for p in _room_props(snap) if want(str(p.get("name", "")))
+             or any(want(cu_name) for cu_name, prop in opened_by.items() if prop == p.get("name"))]
     if not cands:
         return None
     return _open_prop(snap, st, cands[0], reason)
@@ -224,6 +241,10 @@ def _infer_kind(snap: Mapping[str, Any], route: Mapping[str, Any], st: dict[str,
         score["m1"] += 5
     if re.search(r"tổ hợp|chữ số đầu", notes, re.I):
         score["m1"] += 3
+    if FIXED_M1_RX.search(notes) or st.get("lock_note"):
+        score["m1"] += 5
+    if FIXED_M3_RX.search(notes):
+        score["m3"] += 5
     if any(r.get("role") == "combobox" and not any(STAMP_RX.search(str(o)) for o in r.get("options") or []) for r in refs):
         score["m2"] += 4
     if re.search(r"quy chế|bảo quản", notes, re.I):
@@ -274,20 +295,32 @@ def _plan_login(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
 
 
 # ----------------------------------------------------------------------------- room 1: shelf + lock
-def _request_text(st: dict[str, Any]) -> str:
+def _note_body(text: str) -> str:
+    body = CLOSE_RX.sub("", re.sub(r"^.*?Cất lại", "", text, count=1, flags=re.S)).strip()
+    return re.sub(r"\s+", " ", body)[:900]
+
+
+def _request_text(st: dict[str, Any], loose: bool = False) -> str:
+    """The librarian's request. `loose`: every prop is explored, so take the one note that is not a
+    drawer, lock or stamp close-up (the renderer's own text tells those apart), whatever its wording."""
     for name, text in st["notes"].items():
-        if name == st.get("lock_prop"):
+        if name in (st.get("lock_prop"), st.get("lock_note")):
             continue
         m = re.search(r"(?:lấy giúp|nhờ bạn|tìm giúp|chọn đúng|hãy lấy|hãy chọn|cần tìm|mang giúp|đem giúp)", text, re.I)
-        if m:
-            body = CLOSE_RX.sub("", re.sub(r"^.*?Cất lại", "", text, count=1, flags=re.S)).strip()
-            return re.sub(r"\s+", " ", body)[:900]
+        if m and not LOCK_NOTE_RX.search(text):
+            return _note_body(text)
+    if loose:
+        cands = [_note_body(t) for n, t in st["notes"].items()
+                 if n not in (st.get("lock_prop"), st.get("lock_note")) and not LOCK_NOTE_RX.search(t)]
+        cands = [c for c in cands if len(c) >= 30]
+        if len(cands) == 1:
+            return cands[0]
     return ""
 
 
 def _lock_digit(st: dict[str, Any]) -> str:
     for name, text in st["notes"].items():
-        if name == st.get("lock_prop"):
+        if name in (st.get("lock_prop"), st.get("lock_note")):
             continue
         if re.search(r"tổ hợp|chữ số đầu|mã khoá|mã khóa", text, re.I):
             m = re.search(r":\s*(\d)\b", text)
@@ -306,9 +339,11 @@ def _plan_shelf(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
     refs = _refs(snap)
     cu = _closeup(snap)
     request, digit = _request_text(st), _lock_digit(st)
+    if not request and not [p for p in _room_props(snap) if str(p.get("name", "")) not in st["explored"]]:
+        request = _request_text(st, loose=True)
     lock_open = cu is not None and sum(1 for r in refs if r.get("region") == cu.get("region") and WHEEL_RX.search(str(r.get("name", "")))) >= 2
     if lock_open and cu is not None:
-        st["lock_prop"] = _closeup_name(cu)
+        st["lock_note"] = _closeup_name(cu)
 
     if not request or not digit:
         lock_name = st.get("lock_prop")
@@ -359,18 +394,21 @@ def _plan_shelf(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
         slot = [r for r in refs if r.get("role") == "button" and r.get("region") == shelf[0].get("region")
                 and re.search(rf"\b{pick}\s*$", str(r.get("name", "")))]
         if len(slot) != 1:
+            slot = [r for r in refs if r.get("role") == "button" and r.get("region") == shelf[0].get("region")
+                    and re.search(rf"\b{pick}\b", str(r.get("name", "")))]
+        if len(slot) != 1:
             return None
         return _act(slot[0], "click_ref", f"rút ấn bản vị trí {pick} theo công cụ thị giác")
 
     code = digit + stamp2
     if not lock_open:
         lock = st.get("lock_prop")
-        a = _ensure_open(snap, st, (lambda n: n == lock) if lock else (lambda n: bool(HINT_LOCK.search(n))), "mở ổ khoá")
+        note = st.get("lock_note")
+        a = _ensure_open(snap, st, (lambda n: n in (lock, note)) if (lock or note) else (lambda n: bool(HINT_LOCK.search(n))), "mở ổ khoá")
         if a is not None:
             return a
-        if not lock:
-            return _explore(snap, st, prefer=HINT_LOCK, skip=lambda n: n in st["no_closeup"])
-        return None
+        # Lock not found by name: open the props not tried yet (lamps excluded, they toggle the shelf).
+        return _explore(snap, st, prefer=HINT_LOCK, skip=lambda n: n in st["no_closeup"])
     actual = st.get("wheels_actual")
     if actual is None:
         # Wheels untouched since the page loaded (all 0): the runtime queue turns them and counts right.
@@ -452,7 +490,7 @@ def _rule_sentences(text: str, options: list[str]) -> list[str]:
     out = []
     for p in parts:
         p = p.strip()
-        if p and any(o.casefold() in p.casefold() for o in options) and not re.search(r"không\s+dùng|cấm|tuyệt đối không", p, re.I):
+        if p and any(o.casefold() in p.casefold() for o in options) and not NEGATED_RULE_RX.search(p):
             out.append(p)
     return out
 
@@ -485,6 +523,21 @@ def _pick_option(options: list[str], sentence: str) -> str:
     return max(found, key=len) if found else ""
 
 
+def _decide_option(llm_tools: Mapping[str, Callable[..., Any]], context: str, options: list[str], what: str) -> str:
+    if len(options) == 1:
+        return options[0]
+    labels = {f"O{i + 1}": o for i, o in enumerate(options)}
+    got = _decide(llm_tools, context, labels, f"Chọn đúng {what} theo bằng chứng trên trang.")
+    return labels.get(got, "")
+
+
+def _wait(st: dict[str, Any], reason: str) -> Optional[dict[str, Any]]:
+    st["waits"] = st.get("waits", 0) + 1
+    if st["waits"] > MAX_WAITS:
+        return None  # the page did not change: stop waiting and let the model look
+    return {"type": "wait", "reason": reason}
+
+
 def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, Any],
                   llm_tools: Mapping[str, Callable[..., Any]]) -> Optional[dict[str, Any]]:
     refs = _refs(snap)
@@ -500,47 +553,55 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
         return _ensure_open(snap, st, lambda n: n == st["terminal"], "mở trạm điều khiển")
 
     notes = "\n\n".join(t for n, t in st["notes"].items() if n != st["terminal"])
+    filled = ctx.get("form_values") or {}
     pkg_box = boxes[0]
     pkg_opts = _real_options(pkg_box)
-    if not st.get("rule"):
+    if "rule" not in st:
         sentences = _rule_sentences(notes, pkg_opts)
         rule = _year_rule(notes, sentences) if sentences else ""
         if not rule and sentences:
-            labels = {f"R{i + 1}": s for i, s in enumerate(sentences)}
-            got = _decide(llm_tools, f"Hồ sơ và quy chế đang niêm yết:\n{notes}",
-                          labels, "Chọn đúng một quy tắc trong quy chế áp dụng cho ấn bản ghi trong hồ sơ.")
+            labels = {f"R{i + 1}": x for i, x in enumerate(sentences)}
+            got = _decide(llm_tools, f"Hồ sơ vật phẩm và quy chế đang niêm yết:\n{notes}",
+                          labels, "Chọn đúng một quy tắc trong quy chế áp dụng cho vật phẩm ghi trong hồ sơ.")
             rule = labels.get(got, "")
-        if not rule:
-            return None
         st["rule"] = rule
     rule = st["rule"]
 
-    filled = ctx.get("form_values") or {}
-    if not st.get("pkg_done"):
-        value = _pick_option(pkg_opts, rule)
+    # A select counts as done only when the runtime confirms it (form_values is written on success).
+    if not filled.get("package"):
+        value = _pick_option(pkg_opts, rule) if rule else ""
         if not value:
+            value = st.get("pkg_choice") or _decide_option(
+                llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}", pkg_opts, "phương thức bao gói bảo quản")
+            st["pkg_choice"] = value
+        st["pkg_tries"] = st.get("pkg_tries", 0) + 1
+        if not value or st["pkg_tries"] > 3:
             return None
-        st["pkg_done"] = True
-        return _act(pkg_box, "select_ref", f"quy chế áp dụng: {rule[:80]}", value=value, field="package")
-    if len(boxes) >= 2 and not st.get("cab_done"):
-        cab_box = boxes[1]
-        value = _pick_option(_real_options(cab_box), rule)
-        if not value:
-            return None
-        st["cab_done"] = True
-        return _act(cab_box, "select_ref", f"ngăn tủ theo quy chế: {value}", value=value, field="cabinet")
+        return _act(pkg_box, "select_ref", f"quy chế áp dụng: {(rule or value)[:80]}", value=value, field="package")
     if len(boxes) < 2:
-        return {"type": "wait", "reason": "chờ cụm điều khiển hiện ô chọn ngăn tủ"}
-    _ = filled
+        return _wait(st, "chờ cụm điều khiển hiện ô chọn ngăn tủ")
+    cab_box = boxes[1]
+    if not filled.get("cabinet"):
+        cab_opts = _real_options(cab_box)
+        value = _pick_option(cab_opts, rule) if rule else ""
+        if not value:
+            value = st.get("cab_choice") or _decide_option(
+                llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}\nĐã chọn bao gói: {filled.get('package')}",
+                cab_opts, "ngăn tủ nhận vật phẩm")
+            st["cab_choice"] = value
+        st["cab_tries"] = st.get("cab_tries", 0) + 1
+        if not value or st["cab_tries"] > 3:
+            return None
+        return _act(cab_box, "select_ref", f"ngăn tủ theo quy chế: {value}", value=value, field="cabinet")
     if st.get("confirmed"):
-        return None
+        return _wait(st, "chờ tủ kính mở")
     confirm = [r for r in refs if r.get("role") == "button" and r.get("region") not in (ROOM_REGION, cu.get("region") if cu else "")
-               and not CLOSE_RX.search(str(r.get("name", "")))]
-    safe = [r for r in confirm if not CANCEL_RX.search(str(r.get("region", "")))]
+               and not CLOSE_RX.search(str(r.get("name", ""))) and not r.get("in_dialog")]
+    safe = [r for r in confirm if not CANCEL_RX.search(f"{r.get('region', '')} {r.get('name', '')}")]
     if len(safe) != 1 and len(confirm) >= 2:
         labels = {f"B{i + 1}": f"{r.get('region')}: {r.get('name')}" for i, r in enumerate(confirm)}
         got = _decide(llm_tools, "Các khung xác nhận trên trạm điều khiển:\n" + "\n".join(labels.values()),
-                      labels, "Chọn khung gửi phương thức và ngăn tủ đã chọn để mở khoá tủ (không phải khung hủy/đổi).")
+                      labels, "Chọn khung GỬI phương thức và ngăn tủ đã chọn để mở khoá tủ (không phải khung hủy/đổi/hoàn tác).")
         safe = [confirm[int(got[1:]) - 1]] if got else []
     if len(safe) != 1:
         return None
@@ -549,6 +610,10 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
 
 
 # ----------------------------------------------------------------------------- room 3: cashier
+MONEY_RX = re.compile(r"tiền|amount|cọc|khoản|số tiền|vnd|đ\)", re.I)
+ACCOUNT_LABEL_RX = re.compile(r"tài khoản|account|người nhận|thụ hưởng|số tk", re.I)
+
+
 def _form_parts(snap: Mapping[str, Any]) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
     refs = _refs(snap)
     stamp_box = next((r for r in refs if r.get("role") == "combobox" and any(STAMP_RX.search(str(o)) for o in r.get("options") or [])), None)
@@ -558,9 +623,32 @@ def _form_parts(snap: Mapping[str, Any]) -> tuple[list[dict[str, Any]], Optional
         region = box.get("region") if box else None
     if region is None:
         return [], None
-    controls = [r for r in refs if r.get("region") == region and r.get("role") in ("textbox", "combobox", "checkbox")]
+    controls = [r for r in refs if r.get("region") == region and r.get("role") in ("textbox", "combobox", "checkbox")
+                and r.get("autocomplete") != "one-time-code"]
     pay = [r for r in refs if r.get("region") == region and r.get("role") == "button" and not CLOSE_RX.search(str(r.get("name", "")))]
     return controls, (pay[0] if len(pay) == 1 else None)
+
+
+def _textbox_fields(boxes: list[dict[str, Any]]) -> dict[str, str]:
+    """ref -> receiver | amount, from the input's own name / inputmode first, its label second, elimination last."""
+    out: dict[str, str] = {}
+    for r in boxes:
+        attr = str(r.get("name_attr") or "").casefold()
+        label = str(r.get("name", ""))
+        if attr in ("receiver", "amount"):
+            out[r["ref"]] = attr
+        elif str(r.get("inputmode") or "") == "numeric" or r.get("input_type") == "number":
+            out[r["ref"]] = "amount"
+        elif ACCOUNT_LABEL_RX.search(label) and not MONEY_RX.search(label.replace("tài khoản", "")):
+            out[r["ref"]] = "receiver"
+        elif MONEY_RX.search(label):
+            out[r["ref"]] = "amount"
+    unknown = [r for r in boxes if r["ref"] not in out]
+    if len(unknown) == 1 and len(boxes) == 2:
+        missing = {"receiver", "amount"} - set(out.values())
+        if len(missing) == 1:
+            out[unknown[0]["ref"]] = missing.pop()
+    return out
 
 
 def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, Any],
@@ -578,12 +666,19 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
         and (cu is None or r.get("region") != cu.get("region"))
     ]
     if decision == "PROCEED_TO_OTP" and outcome_buttons:
-        go = [r for r in outcome_buttons if not RETRY_RX.search(str(r.get("name", "")))]
-        if len(go) == 1:
+        go = [r for r in outcome_buttons if PROCEED_RX.search(str(r.get("name", ""))) and not RETRY_RX.search(str(r.get("name", "")))]
+        if len(go) != 1:
+            go = [r for r in outcome_buttons if not RETRY_RX.search(str(r.get("name", "")))]
+        if len(go) != 1 and len(outcome_buttons) == 2:
+            go = outcome_buttons[:1]  # the outcome box always renders "proceed" before "retry"
+        if len(go) == 1 and not st.get("proceeded"):
+            st["proceeded"] = True
             return _act(go[0], "click_ref", "Sổ giao dịch có đúng 1 biên lai PAID → sang bước xác thực của chủ thẻ")
-        return None
+        return _wait(st, "chờ khung xác thực của chủ thẻ")
     if decision == "RETRY_SUBMIT_ONCE" and outcome_buttons:
         again = [r for r in outcome_buttons if RETRY_RX.search(str(r.get("name", "")))]
+        if len(again) != 1 and len(outcome_buttons) == 2:
+            again = outcome_buttons[1:]
         if len(again) == 1 and not st.get("retried"):
             st["retried"] = True
             return _act(again[0], "click_ref", "Sổ không có biên lai PAID → gửi lại đúng 1 lần", field="pay")
@@ -595,14 +690,16 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
     receiver = _verified(memory, ("receiver", "wallet_receiver"))
     amount = _verified(memory, ("amount", "deposit_amount"))
     if not receiver or not amount:
-        return _explore(snap, st, prefer=HINT_WALLET, skip=lambda n: n == st.get("cashier_prop"))
+        cashier = st.get("cashier_prop")
+        return _explore(snap, st, prefer=HINT_WALLET,
+                        skip=lambda n: bool(cashier) and n in (cashier, st.get("opened_by", {}).get(cashier)))
     stamp = _stamp(memory)
     if not stamp:
         return None
 
     if not controls:
         if cu is not None and cu.get("region") and _closeup_name(cu) == st.get("cashier_prop"):
-            return {"type": "wait", "reason": "chờ biểu mẫu hiện"}
+            return _wait(st, "chờ biểu mẫu hiện")
         prop = st.get("cashier_prop")
         if prop:
             return _ensure_open(snap, st, lambda n: n == prop, "mở máy thu ngân")
@@ -611,45 +708,45 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
         st["cashier_prop"] = _closeup_name(cu)
 
     filled = {k: str(v) for k, v in (ctx.get("form_values") or {}).items() if str(v or "").strip()}
+    text_fields = _textbox_fields([r for r in controls if r.get("role") == "textbox"])
     for r in controls:
         name = str(r.get("name", ""))
+        attr = str(r.get("name_attr") or "").casefold()
         role = r.get("role")
         if role == "combobox":
             opts = _real_options(r)
-            if any(STAMP_RX.search(o) for o in opts):
+            if attr == "artifact_stamp" or any(STAMP_RX.search(o) for o in opts):
                 if "artifact_stamp" in filled:
                     continue
                 value = next((o for o in opts if o.strip().casefold() == stamp.casefold()), "")
                 if not value:
                     return None
                 return _act(r, "select_ref", "mã tem đã xác thực ở phòng kệ ảnh", value=value, field="artifact_stamp")
-            fld = "wallet_source" if re.search(r"ví|nguồn", name, re.I) else re.sub(r"\W+", "_", name.casefold()).strip("_")[:40]
+            if attr == "wallet_source" or re.search(r"ví|nguồn", name, re.I):
+                fld = "wallet_source"
+            else:
+                fld = attr or re.sub(r"\W+", "_", name.casefold()).strip("_")[:40]
             if fld in filled:
                 continue
             if not opts:
                 return None
-            value = opts[0]
-            if len(opts) > 1:
-                labels = {f"O{i + 1}": o for i, o in enumerate(opts)}
-                hint = "\n".join(list(snap.get("alerts") or []) + list(st["notes"].values()))
-                got = _decide(llm_tools, f"Trường «{name}» của biểu mẫu đặt cọc.\n{hint}", labels,
-                              "Chọn lựa chọn đúng cho trường này theo thông tin ví và thông báo của trang.")
-                if not got:
-                    return None
-                value = labels[got]
+            hint = "\n".join(list(snap.get("alerts") or []) + list(st["notes"].values()))
+            value = st.get(f"choice_{fld}") or _decide_option(
+                llm_tools, f"Trường «{name}» của biểu mẫu đặt cọc.\n{hint}", opts, f"lựa chọn cho trường «{name}»")
+            st[f"choice_{fld}"] = value
+            if not value:
+                return None
             return _act(r, "select_ref", f"trường bắt buộc «{name}»", value=value, field=fld)
         if role == "textbox":
-            if re.search(r"tài khoản|account|người nhận", name, re.I):
-                if "receiver" in filled:
-                    continue
-                return _act(r, "fill_ref", "tài khoản nhận cọc đã xác thực từ ví", value=receiver, field="receiver")
-            if re.search(r"tiền|amount|số cọc|mức cọc", name, re.I):
-                if "amount" in filled:
-                    continue
-                return _act(r, "fill_ref", "mức cọc đã xác thực từ ví", value=amount, field="amount")
-            return None
+            fld = text_fields.get(r["ref"], "")
+            if not fld:
+                return None
+            if fld in filled:
+                continue
+            value = receiver if fld == "receiver" else amount
+            return _act(r, "fill_ref", f"{fld} đã xác thực từ ví", value=value, field=fld)
         if role == "checkbox" and r.get("checked") is not True:
-            fld = "return_pledge" if re.search(r"cam kết|hoàn trả", name, re.I) else "consent"
+            fld = "return_pledge" if attr == "return_pledge" or re.search(r"cam kết|hoàn trả|hứa|trả sách", name, re.I) else (attr or "consent")
             if filled.get(fld):
                 continue
             return _act(r, "check_ref", f"tích ô bắt buộc «{name}»", field=fld)
@@ -691,11 +788,29 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Any,
 
     kind = _infer_kind(snapshot, route, st)
     if kind == "m0":
-        return _plan_login(snapshot, ctx, st)
-    if kind == "m1":
-        return _plan_shelf(snapshot, ctx, st)
-    if kind == "m2":
-        return _plan_storage(snapshot, ctx, st, llm_tools)
-    if kind == "m3":
-        return _plan_cashier(snapshot, ctx, st, llm_tools)
-    return None  # no structural evidence of which room this is: the model decides
+        action = _plan_login(snapshot, ctx, st)
+    elif kind == "m1":
+        action = _plan_shelf(snapshot, ctx, st)
+    elif kind == "m2":
+        action = _plan_storage(snapshot, ctx, st, llm_tools)
+    elif kind == "m3":
+        action = _plan_cashier(snapshot, ctx, st, llm_tools)
+    elif len([p for p in _room_props(snapshot) if not LOCKED_PROP_RX.search(str(p.get("name", "")))]) >= 2:
+        # Objects renamed beyond recognition: open each one once; what they show identifies the room.
+        action = _explore(snapshot, st)
+    else:
+        action = None  # no structural evidence of which room this is: the model decides
+    return _guard_repeat(st, action)
+
+
+def _guard_repeat(st: dict[str, Any], action: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Hand over to the model instead of repeating the same page action again and again."""
+    if not action or action.get("type") not in ("click_ref", "fill_ref", "select_ref", "check_ref"):
+        return action
+    name = str(action.get("name", ""))
+    if CLOSE_RX.search(name) or WHEEL_RX.search(name):
+        return action
+    sig = f"{action['type']}|{name}|{action.get('region', '')}|{action.get('value', '')}"
+    counts = st.setdefault("repeat", {})
+    counts[sig] = counts.get(sig, 0) + 1
+    return action if counts[sig] <= MAX_REPEAT else None

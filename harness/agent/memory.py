@@ -166,6 +166,14 @@ def update_memory(
             flags=re.IGNORECASE,
         )
 
+        if not wallet_receiver:
+            # The receiver label can be renamed per case, but the wallet card always lists the
+            # account right before its fixed "Mức cọc quy định" row (value followed by a Copy button).
+            wallet_receiver = re.search(
+                r"\n\s*([A-Z0-9]+(?:-[A-Z0-9]+)+)\s*(?:Copy)?\s*\n\s*Mức cọc quy định",
+                text,
+            )
+
         if wallet_receiver:
             receiver = wallet_receiver.group(1).strip()
 
@@ -221,7 +229,8 @@ def update_memory(
                 and events["room_changed"]
                 and len(completed) == pending.get("completed_count", -2) + 1
                 and last.get("screen_index") == previous_screen
-                and last.get("room") == "m1"
+                # No room-name check: the runtime labels rooms by fixed object names, which a
+                # case can rename; the pending observation itself was only taken at the shelf.
                 and last.get("action_type") == "click_ref"
                 and last.get("gate_verdict") == "ALLOW"
                 and last.get("ok") is True
