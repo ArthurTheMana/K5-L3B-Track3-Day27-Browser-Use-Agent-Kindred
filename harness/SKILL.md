@@ -27,8 +27,8 @@
 
 ## [CONTEXT: muc_luc]
 ### Khu vực kệ ấn bản & ổ khóa xác nhận
-- **1. Thứ tự thu thập manh mối:** Đọc yêu cầu của phiên hiện tại, mở các manh mối liên quan đến mã và đặc điểm ấn bản, bật đèn nếu giao diện cung cấp. Đóng cận cảnh trước khi chuyển sang kệ; kiểm tra kệ đã hiển thị rõ.
-- **2. Công cụ thị giác & Thăng cấp bộ nhớ:** Khi kệ ảnh đã rõ và route cho phép, dùng visual_triage_shelf để so khớp yêu cầu với bằng chứng thị giác. Mã tem mới đọc chỉ là giả thuyết cho đến khi giao diện xác nhận mở khóa và nhận đúng ấn bản. Duy trì dữ kiện bền đã xác thực khi chuyển phòng.
+- **1. Thứ tự thu thập manh mối:** Đọc yêu cầu của phiên hiện tại và các manh mối về mã cùng đặc điểm ấn bản. Trước khi phân tích kệ, đóng mọi cận cảnh đang che giao diện, bật nút đèn trong vùng Căn phòng nếu có, rồi quan sát lại. Chỉ tiếp tục khi snapshot mới hiển thị ít nhất 3 ảnh ấn bản trong kệ.
+- **2. Công cụ thị giác & Thăng cấp bộ nhớ:** Chỉ gọi `visual_triage_shelf` khi route cho phép và snapshot hiện tại có ảnh kệ. Nếu chưa thấy ảnh, không gọi công cụ thị giác; bật đèn hoặc quan sát lại để tìm nguyên nhân. Dùng công cụ để so khớp yêu cầu với bằng chứng thị giác. Mã tem mới đọc chỉ là giả thuyết cho đến khi giao diện xác nhận mở khóa và nhận đúng ấn bản. Duy trì dữ kiện bền đã xác thực khi chuyển phòng.
 - **3. Hành động cấm:** Không chọn mù, không đoán mã và không lặp lại thao tác thất bại nếu chưa có bằng chứng mới.
 
 ## [CONTEXT: khi_ap]

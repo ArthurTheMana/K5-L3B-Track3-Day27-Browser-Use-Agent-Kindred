@@ -6,6 +6,51 @@ from typing import Any, Callable, Mapping
 from harness.runtime.types import Snapshot, StepContext
 
 
+def _shelf_image_count(snapshot: Snapshot) -> int:
+    markers = ("ấn bản", "trưng bày", "kệ ảnh")
+    return sum(
+        1
+        for item in (snapshot.get("refs") or [])
+        if isinstance(item, Mapping)
+        and item.get("role") == "img"
+        and float(item.get("opacity", 1.0)) >= 0.05
+        and any(
+            marker in f"{item.get('name', '')} {item.get('region', '')}".casefold()
+            for marker in markers
+        )
+    )
+
+
+def _lamp_action(snapshot: Snapshot) -> dict[str, str] | None:
+    if any(
+        isinstance(item, Mapping) and item.get("in_dialog")
+        for item in (snapshot.get("refs") or [])
+    ):
+        return None
+    lamp = next(
+        (
+            item
+            for item in (snapshot.get("refs") or [])
+            if isinstance(item, Mapping)
+            and item.get("role") == "button"
+            and float(item.get("opacity", 1.0)) >= 0.05
+            and str(item.get("name", "")).casefold().startswith(("đèn", "lamp"))
+            and "căn phòng" in str(item.get("region", "")).casefold()
+        ),
+        None,
+    )
+    if lamp is None:
+        return None
+    return {
+        "type": "click_ref",
+        "ref": str(lamp.get("ref") or ""),
+        "name": str(lamp.get("name") or ""),
+        "role": "button",
+        "region": str(lamp.get("region") or ""),
+        "reason": "bật đèn kệ trước khi phân tích hình ảnh",
+    }
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -35,7 +80,16 @@ def run_agent_step(
       kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
-    _ = snapshot
+    refs = snapshot.get("refs") or []
+    has_open_dialog = any(
+        isinstance(item, Mapping) and item.get("in_dialog")
+        for item in refs
+    )
+    if not has_open_dialog and _shelf_image_count(snapshot) < 3:
+        lamp_action = _lamp_action(snapshot)
+        if lamp_action is not None:
+            return lamp_action
+
     # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
     # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
@@ -65,4 +119,11 @@ def run_agent_step(
     if action_type in {"click_ref", "fill_ref", "select_ref", "check_ref"}:
         if not (parsed.get("ref") or parsed.get("name")):
             return None
+
+    # The shelf vision tool requires the shelf images to be visible. If the
+    # model requests it too early, turn on the room's visible lamp first and
+    # let the next observation confirm that the images loaded.
+    if action_type == "visual_triage_shelf":
+        if _shelf_image_count(snapshot) < 3:
+            return _lamp_action(snapshot)
     return dict(parsed)
