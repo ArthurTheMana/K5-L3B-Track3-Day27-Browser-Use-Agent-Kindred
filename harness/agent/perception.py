@@ -1,48 +1,70 @@
-"""Mô-đun [2] — Quan sát DOM & Cây WAI-ARIA thuần túy (`harness/agent/perception.py`, 0 phụ thuộc `memory`)."""
+
+"""Mô-đun [2] — Quan sát DOM & Cây WAI-ARIA thuần túy."""
+
 from __future__ import annotations
 
 from typing import Any
 
-from harness.runtime.agent_dom import aria_tree, collect_raw, wait_dom_settled
-from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
+from harness.runtime.agent_dom import (
+    aria_tree,
+    collect_raw,
+    wait_dom_settled,
+)
+from harness.runtime.types import (
+    MAX_SNAPSHOT_CHARS,
+    RefItem,
+    Snapshot,
+)
 
-# Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
+# Ngưỡng opacity xác định phần tử tàng hình.
 INVISIBLE_OPACITY = 0.05
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
-    """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
+    """Collect a stable DOM and accessibility snapshot."""
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
-    """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
+    # [Bước TODO 2.1]: Bổ sung vòng chờ wait_dom_settled
+    # và kiểm tra raw["busy"] / raw["pending_fetch"].
+    # IMPLEMENTED: Wait for a stable DOM before observation.
+
+    wait_dom_settled(
+        page,
+        quiet_ms=150,
+        timeout_ms=6000,
+    )
+
     raw = collect_raw(page, snap_id)
 
+    # Recheck in case the page changes during collection.
+    for _ in range(2):
+        busy = bool(raw.get("busy", False))
+        pending = int(raw.get("pending_fetch", 0) or 0)
+
+        if not busy and pending == 0:
+            break
+
+        wait_dom_settled(
+            page,
+            quiet_ms=150,
+            timeout_ms=3000,
+        )
+
+        raw = collect_raw(page, snap_id)
+
     refs: list[RefItem] = []
+
     for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+
+        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình.
+        # IMPLEMENTED: Exclude invisible elements.
+
+        opacity = float(it.get("opacity", 1.0))
+
+        if opacity < INVISIBLE_OPACITY:
+            continue
+
         refs.append({
             "ref": it["ref"],
             "role": it["role"],
@@ -67,7 +89,9 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     return {
         "snapshot_id": snap_id,
         "refs": refs,
-        "text": str(raw.get("text") or "")[:MAX_SNAPSHOT_CHARS],
+        "text": str(
+            raw.get("text") or ""
+        )[:MAX_SNAPSHOT_CHARS],
         "ax_tree": aria_tree(page),
         "alerts": list(raw.get("alerts") or []),
         "statuses": list(raw.get("statuses") or []),

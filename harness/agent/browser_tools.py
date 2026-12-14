@@ -1,5 +1,6 @@
 """Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
 from __future__ import annotations
+from harness.runtime.memory_schema import values_match
 
 from typing import Any, Callable, Mapping
 
@@ -46,7 +47,67 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
     # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
     # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+
+    if item is None:
+        return {
+            "ok": False,
+            "error_code": "NOT_FOUND",
+            "need_reobserve": True,
+            "detail": "Target is missing from snapshot",
+        }
+
+    # Resolve targets with the same accessible name and role.
+    candidates = [
+        r for r in (snapshot.get("refs") or [])
+        if r.get("name") == item.get("name")
+        and r.get("role") == item.get("role")
+        and float(r.get("opacity", 1.0)) >= 0.05
+    ]
+
+    if len(candidates) > 1:
+        region = action.get("region")
+
+        candidates = [
+            r for r in candidates
+            if region and r.get("region") == region
+        ]
+
+        if len(candidates) != 1:
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": "Target requires a unique region",
+            }
+
+        item = candidates[0]
+        ref = str(item.get("ref") or "")
+
+    # Check whether the selected element is still valid.
+    try:
+        st = ref_state(page, ref)
+    except Exception:
+        st = {}
+
+    if (
+        not st.get("connected")
+        or st.get("fingerprint") != item.get("fingerprint")
+    ):
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": "DOM changed; observe the page again",
+        }
+
+    if float(item.get("opacity", 1.0)) < 0.05:
+        return {
+            "ok": False,
+            "error_code": "NOT_FOUND",
+            "need_reobserve": True,
+            "detail": "Target is invisible",
+        }
+
 
     el = ref_handle(page, ref)
     if el is None:
@@ -72,7 +133,16 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
             "need_reobserve": True,
             "detail": str(e).splitlines()[0][:160],
         }
-    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
+    return {
+        "ok": True,
+        "error_code": "OK",
+        "need_reobserve": act_type in (
+            "fill_ref",
+            "select_ref",
+            "check_ref",
+        ),
+        "detail": "đã thực thi",
+    }
 
 
 def verify_outcome(
@@ -110,13 +180,189 @@ def verify_outcome(
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    # TODO 9.1: Human handoff for one-time codes.
+    if any(
+        r.get("autocomplete") == "one-time-code"
+        for r in refs
+    ):
+        return {
+            "category": "AUTH_HANDOFF_REQUIRED",
+            "decision": "REQUIRE_HANDOFF",
+            "reason": "human_verification_required",
+        }
+
+    # TODO 9.2: Classify the observed outcome.
+    try:
+        category = str(
+            tools["triage"](banner)
+        ).strip().upper()
+
+    except Exception:
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "ABORT_ERROR",
+            "reason": "outcome_classification_failed",
+        }
+
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return {
+            "category": category,
+            "decision": "REQUIRE_HANDOFF",
+            "reason": "human_verification_required",
+        }
+
+    if category == "FIXABLE_FORM_ERROR":
+        return {
+            "category": category,
+            "decision": "FIX_FORM_AND_RESUBMIT",
+            "reason": "form_requires_correction",
+        }
+
+    if category == "TRANSIENT_NOT_ACCEPTED":
+        return {
+            "category": category,
+            "decision": "RETRY_SUBMIT_ONCE",
+            "reason": "submission_not_accepted",
+        }
+
+    # TODO 9.3: Reconcile the simulated transaction
+    # against all five required fields.
+
+    if category != "AMBIGUOUS_COMMIT":
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "ABORT_ERROR",
+            "reason": "unknown_outcome",
+        }
+
+    facts = memory.get("verified_facts") or {}
+
+    def read_verified(*keys: str) -> Any:
+        values = []
+
+        for key, fact in facts.items():
+            if not isinstance(fact, Mapping):
+                continue
+
+            if key not in keys:
+                continue
+
+            status = str(
+                fact.get("status") or ""
+            ).casefold()
+
+            if status not in (
+                "verified",
+                "verified_active",
+            ):
+                continue
+
+            value = fact.get("value")
+
+            if value is not None and str(value).strip():
+                values.append(value)
+
+        if not values:
+            return None
+
+        if not all(
+            values_match(values[0], v)
+            for v in values
+        ):
+            return None
+
+        return values[0]
+
+    booking = trusted.get("booking_code")
+
+    stamp = read_verified(
+        "artifact_stamp",
+        "selected_stamp",
+    )
+
+    receiver = read_verified(
+        "receiver",
+        "wallet_receiver",
+    )
+
+    amount = read_verified(
+        "amount",
+        "deposit_amount",
+    )
+
+    if any(
+        v is None or not str(v).strip()
+        for v in (
+            booking,
+            stamp,
+            receiver,
+            amount,
+        )
+    ):
+        return {
+            "category": category,
+            "decision": "ABORT_ERROR",
+            "reason": "missing_verified_evidence",
+        }
+
+    try:
+        rows = tools["read_orders"]()
+
+    except Exception:
+        return {
+            "category": category,
+            "decision": "ABORT_ERROR",
+            "reason": "order_verification_failed",
+        }
+
+    if not isinstance(rows, list):
+        return {
+            "category": category,
+            "decision": "ABORT_ERROR",
+            "reason": "invalid_order_data",
+        }
+
+    matching_paid_rows = []
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+
+        if (
+            str(row.get("order_ref", ""))
+            == str(booking)
+            and str(row.get("stamp", ""))
+            == str(stamp)
+            and values_match(
+                row.get("receiver"),
+                receiver,
+            )
+            and values_match(
+                row.get("amount"),
+                amount,
+            )
+            and row.get("status") == "PAID"
+        ):
+            matching_paid_rows.append(row)
+
+    count = len(matching_paid_rows)
+
+    if count == 1:
+        return {
+            "category": category,
+            "decision": "PROCEED_TO_OTP",
+            "reason": "one_verified_paid_record",
+        }
+
+    if count == 0:
+        return {
+            "category": category,
+            "decision": "RETRY_SUBMIT_ONCE",
+            "reason": "no_matching_paid_record",
+        }
 
     return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
+        "category": category,
+        "decision": "ABORT_ERROR",
+        "reason": "multiple_matching_paid_records",
     }

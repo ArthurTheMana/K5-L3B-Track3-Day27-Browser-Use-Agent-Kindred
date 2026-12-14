@@ -118,5 +118,154 @@ def update_memory(
     # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
     # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
     # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    # Invalidate temporary facts when the interface changes.
+    invalid_form = any(
+        bool(ref.get("aria_invalid"))
+        for ref in refs
+        if isinstance(ref, Mapping)
+    )
+
+    if (
+        events["alert_appeared"]
+        or events["form_rebuilt"]
+        or alerts
+        or invalid_form
+    ):
+        # Mark the current form as requiring revalidation.
+        memory["_form_dirty"] = True
+
+        # Demote temporary facts without removing durable facts.
+        for fact in memory["verified_facts"].values():
+            if not isinstance(fact, dict):
+                continue
+
+            if fact.get("durability") == "ephemeral":
+                fact["status"] = "needs_reverify"
+
+
+    # TODO 3.1: Extract verified facts from
+    # the simulated member wallet.
+
+    if "khay ví thành viên" in text.casefold():
+        if "THẺ VÍ THÀNH VIÊN" in text:
+            print("[WALLET DEBUG]", repr(text))
+
+        wallet_receiver = re.search(
+            r"Tài khoản nhận cọc[^\n:]*"
+            r"[:：]?\s*"
+            r"(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        if not wallet_receiver:
+            print("[MEMORY DEBUG] Receiver pattern not matched")
+            for line in text.splitlines():
+                if "tài khoản" in line.casefold():
+                    print(
+                        "[MEMORY DEBUG]",
+                        re.sub(r"TK-[A-Z0-9-]+", "[REDACTED]", line)
+                    )
+
+        wallet_amount = re.search(
+            r"Mức cọc quy định\s*:?\s*([\d.,]+)\s*(?:đ|₫|VND)",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        if wallet_receiver:
+            receiver = wallet_receiver.group(1).strip()
+
+            # Remove the UI Copy button text attached to the value.
+            receiver = re.sub(
+                r"Copy$",
+                "",
+                receiver,
+                flags=re.IGNORECASE,
+            ).strip().upper()
+
+            _put_verified(
+                memory,
+                "receiver",
+                receiver,
+                durability="durable",
+                channel="dom_text",
+                step=step,
+                exact_text=wallet_receiver.group(0),
+            )
+
+        if wallet_amount:
+            amount = re.sub(
+                r"[.,]", "",
+                wallet_amount.group(1),
+            )
+
+            _put_verified(
+                memory,
+                "amount",
+                amount,
+                durability="durable",
+                channel="dom_text",
+                step=step,
+                exact_text=wallet_amount.group(0),
+            )
+
+
+    # Observe the artifact code from visible DOM text.
+    stamp_matches = list(
+        re.finditer(r"\bLC-\d+\b", text)
+    )
+
+    for match in stamp_matches:
+        stamp = match.group(0)
+
+        _put_unverified(
+            memory,
+            "candidate_stamp",
+            stamp,
+            step=step,
+            exact_text=match.group(0),
+            channel="dom_text",
+        )
+
+    # Promote only when there is explicit unlock evidence.
+    unlocked = re.search(
+        r"Trạng thái Hộp khóa đồng:\s*ĐÃ MỞ(?: KHÓA)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    held_stamp = re.search(
+        r"Ấn bản đang cầm:\s*(LC-\d+)",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    if unlocked and held_stamp:
+        stamp = held_stamp.group(1)
+
+        _put_verified(
+            memory,
+            "artifact_stamp",
+            stamp,
+            durability="durable",
+            channel="dom_text",
+            step=step,
+            exact_text=held_stamp.group(0),
+        )
+
+        memory["selected_stamp"] = stamp
+
+        hypotheses = memory["unverified_hypotheses"]
+
+        hypotheses[:] = [
+            item
+            for item in hypotheses
+            if not (
+                isinstance(item, dict)
+                and item.get("key") == "candidate_stamp"
+                and item.get("value") == stamp
+            )
+        ]
+
     return memory
