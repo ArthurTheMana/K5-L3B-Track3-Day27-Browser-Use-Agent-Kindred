@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
+from harness.agent.kindred_planner import plan_step
 from harness.runtime.types import Snapshot, StepContext
 
 
@@ -80,6 +81,17 @@ def run_agent_step(
       kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
+    # Deterministic planner first: page structure + verified memory decide most steps with no
+    # chat call; it only spends a cheap `call_decision` when a rule must be interpreted. It returns
+    # None when unsure (unknown room, failed unlock...), and only then do we pay for the chat call below.
+    try:
+        planned = plan_step(snapshot, route, ctx, llm_tools)
+    except Exception:  # noqa: BLE001 - a planner bug must never stop the run; fall back to the model
+        planned = None
+    if isinstance(planned, Mapping) and planned.get("type"):
+        return dict(planned)
+    # Fallback path only (planner was unsure): before paying for a chat call, turn on the shelf
+    # lamp when the shelf images are not visible yet.
     refs = snapshot.get("refs") or []
     has_open_dialog = any(
         isinstance(item, Mapping) and item.get("in_dialog")

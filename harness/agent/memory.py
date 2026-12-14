@@ -151,7 +151,7 @@ def update_memory(
     # TODO 3.1: Extract verified facts from
     # the simulated member wallet.
 
-    if "khay ví thành viên" in text.casefold():
+    if re.search(r"Tài khoản nhận cọc|Mức cọc quy định", text, flags=re.IGNORECASE):
         wallet_receiver = re.search(
             r"Tài khoản nhận cọc[^\n:]*"
             r"[:：]?\s*"
@@ -226,7 +226,6 @@ def update_memory(
                 and last.get("gate_verdict") == "ALLOW"
                 and last.get("ok") is True
                 and last.get("step", -1) >= pending.get("step", 0)
-                and re.search(r"Mở chốt khóa", str(last.get("name", "")), re.I)
             ):
                 stamp = pending["value"]
                 _put_verified(
@@ -258,7 +257,11 @@ def update_memory(
         and ref.get("region") == "Căn phòng"
         and re.search(r"Hộp khoá đồng|Hộp khóa đồng|Ngăn thẻ|Tờ dặn", str(ref.get("name", "")), re.I)
         for ref in refs
-    )
+    ) or sum(
+        1 for ref in refs
+        if isinstance(ref, Mapping) and ref.get("role") == "img"
+        and "cận cảnh" not in str(ref.get("name", "")).casefold()
+    ) >= 3
     if len(stamp_values) == 1 and (shelf_context or "cận cảnh" in text.casefold()):
         stamp = next(iter(stamp_values))
         _put_unverified(

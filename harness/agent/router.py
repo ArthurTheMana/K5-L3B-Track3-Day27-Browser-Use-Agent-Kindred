@@ -69,7 +69,14 @@ def select_model(
         )
     ]
 
-    use_visual = len(shelf_images) >= 3
+    # A shelf is also recognised structurally (renamed objects in a new case):
+    # three or more pictures sharing one region, outside a close-up panel.
+    by_region: dict[str, int] = {}
+    for r in img_refs:
+        if "cận cảnh" not in str(r.get("name", "")).casefold():
+            key = str(r.get("region") or "")
+            by_region[key] = by_region.get(key, 0) + 1
+    use_visual = len(shelf_images) >= 3 or max(by_region.values(), default=0) >= 3
 
     # [Bước TODO 4.2] — Chọn context_id
     # theo nhãn WAI-ARIA, không dùng screen_index.
