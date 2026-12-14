@@ -3,22 +3,23 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from harness.agent.kindred_planner import plan_step
+import re
+
+from harness.agent.kindred_planner import diagnose, is_confident, plan_step
 from harness.runtime.types import Snapshot, StepContext
+
+# The runtime shelf tool only collects images whose name ends in "vị trí <k>".
+_SHELF_IMG_RX = re.compile(r"vị trí \d$")
 
 
 def _shelf_image_count(snapshot: Snapshot) -> int:
-    markers = ("ấn bản", "trưng bày", "kệ ảnh")
     return sum(
         1
         for item in (snapshot.get("refs") or [])
         if isinstance(item, Mapping)
         and item.get("role") == "img"
-        and float(item.get("opacity", 1.0)) >= 0.05
-        and any(
-            marker in f"{item.get('name', '')} {item.get('region', '')}".casefold()
-            for marker in markers
-        )
+        and float(item.get("opacity", 1.0) or 0.0) >= 0.05
+        and _SHELF_IMG_RX.search(str(item.get("name", "")))
     )
 
 
@@ -84,12 +85,16 @@ def run_agent_step(
     # Deterministic planner first: page structure + verified memory decide most steps with no
     # chat call; it only spends a cheap `call_decision` when a rule must be interpreted. It returns
     # None when unsure (unknown room, failed unlock...), and only then do we pay for the chat call below.
-    try:
-        planned = plan_step(snapshot, route, ctx, llm_tools)
-    except Exception:  # noqa: BLE001 - a planner bug must never stop the run; fall back to the model
-        planned = None
+    # A planner exception is not caught here: the runtime logs it as a code warning and makes its one
+    # standard model call for this step, so the run goes on and the error stays visible in the report.
+    planned = plan_step(snapshot, route, ctx, llm_tools)
     if isinstance(planned, Mapping) and planned.get("type"):
         return dict(planned)
+    if is_confident():
+        # The planner knows the room but has no safe next action. Raising hands this step to the
+        # runtime's standard model call (same cost as call_chat below) and records which planner
+        # branch gave up, using only internal counters and flags (no page text).
+        raise RuntimeError(diagnose(ctx))
     # Fallback path only (planner was unsure): before paying for a chat call, turn on the shelf
     # lamp when the shelf images are not visible yet.
     refs = snapshot.get("refs") or []
@@ -137,5 +142,6 @@ def run_agent_step(
     # let the next observation confirm that the images loaded.
     if action_type == "visual_triage_shelf":
         if _shelf_image_count(snapshot) < 3:
-            return _lamp_action(snapshot)
+            # Without shelf images the runtime tool fails the room outright: never let it run.
+            return _lamp_action(snapshot) or {"type": "wait", "reason": "chưa thấy ảnh kệ, chưa gọi công cụ thị giác"}
     return dict(parsed)

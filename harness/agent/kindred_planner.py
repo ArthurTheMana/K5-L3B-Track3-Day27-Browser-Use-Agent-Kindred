@@ -30,6 +30,7 @@ REVEAL_SKIP_RX = re.compile(r"^copy|sao chép", re.I)
 STAMP_RX = re.compile(r"\bLC-(\d{2,})\b")
 ACCOUNT_RX = re.compile(r"\bTK-[A-Z0-9]+(?:-[A-Z0-9]+)*", re.I)
 SLOT_RX = re.compile(r"vision_shelf_result\W+SLOT_(\d+)")
+RUNTIME_SHELF_RX = re.compile(r"vị trí \d$")
 YEAR_RX = re.compile(r"\b(1[5-9]\d\d|20\d\d)\b")
 # Refusal banner of the brass lock, e.g. "tổ hợp 7-5-3 chưa bật được chốt hộp": the digits the wheels showed.
 TRIED_COMBO_RX = re.compile(r"tổ hợp\s*(\d)\s*[-–·.]?\s*(\d)\s*[-–·.]?\s*(\d)\b", re.I)
@@ -128,9 +129,22 @@ def _stamp(memory: Mapping[str, Any]) -> str:
 
 
 # ----------------------------------------------------------------------------- planner state
+# Backup store keyed by (case, run, screen): keeps the planner's memory even if a runtime hands
+# `run_agent_step` a fresh copy of ctx on every step.
+_STORE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_LAST: dict[str, dict[str, Any]] = {}
+
+
 def _state(ctx: Any) -> dict[str, Any]:
-    st = ctx.get("_kindred_planner") if isinstance(ctx, Mapping) else None
-    if not isinstance(st, dict):
+    get = ctx.get if isinstance(ctx, Mapping) else (lambda *_: None)
+    step = int(get("step_index") or 0) if str(get("step_index") or "0").isdigit() else 0
+    st = get("_kindred_planner")
+    if isinstance(st, dict):
+        st["_step"] = step
+        return st
+    key = (str(get("case_id") or ""), str(get("run_index") or ""), str(get("screen_index") or ""))
+    st = _STORE.get(key)
+    if st is None or step <= int(st.get("_step", 0)):  # a new run reuses the key: start over
         st = {
             "notes": {},        # close-up name -> text seen inside it
             "explored": [],     # room props already clicked while exploring
@@ -139,9 +153,34 @@ def _state(ctx: Any) -> dict[str, Any]:
             "kind": "",
             "fallbacks": 0,
         }
-        if isinstance(ctx, dict):
-            ctx["_kindred_planner"] = st
+        _STORE[key] = st
+    st["_step"] = step
+    if isinstance(ctx, dict):
+        ctx["_kindred_planner"] = st
     return st
+
+
+def diagnose(ctx: Any) -> str:
+    """Planner-internal state when it hands a step back to the model (no page text, only counters and flags)."""
+    st = _LAST.get("st")
+    if not isinstance(st, dict):
+        return "kindred: no state"
+    # One letter per flag, two per form field: the runtime keeps only the first 160 characters.
+    flags = {"request": "q", "digit": "d", "pick": "p", "stamp2": "s", "lock_note": "n", "lock_prop": "l",
+             "terminal": "t", "rule": "r", "confirmed": "c", "proceeded": "g", "lock_given_up": "x"}
+    on = "".join(c for f, c in flags.items() if st.get(f))
+    fv = ctx.get("form_values") if isinstance(ctx, Mapping) else None
+    form = ",".join(sorted(str(k)[:2] for k in (fv or {})))
+    return (f"kp k={st.get('kind') or '?'} b={st.get('why', '')} s={st.get('_step')} "
+            f"n={len(st.get('notes') or {})} e={len(st.get('explored') or [])} w={st.get('waits', 0)} "
+            f"r={max((st.get('repeat') or {0: 0}).values())} "
+            f"t={st.get('pkg_tries', 0)}{st.get('cab_tries', 0)}{st.get('unlock_tries', 0)} f={form} o={on}")
+
+
+def is_confident() -> bool:
+    """True once the planner has settled which room kind this is (its give-ups are then worth reporting)."""
+    st = _LAST.get("st")
+    return isinstance(st, dict) and bool(st.get("kind"))
 
 
 def _record_notes(snap: Mapping[str, Any], st: dict[str, Any]) -> None:
@@ -269,7 +308,7 @@ def _plan_login(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
     if not boxes:
         kiosk = [p for p in _room_props(snap) if re.search(r"kiểm thẻ|đăng nhập|xác thực|trạm|cổng vào", str(p.get("name", "")), re.I)]
         if st.get("login_submitted") or len(kiosk) != 1 or str(kiosk[0].get("name", "")) in st["explored"]:
-            return None  # sign-in form not found by structure: let the model look
+            return _none(st, 311)  # sign-in form not found by structure: let the model look
         return _open_prop(snap, st, kiosk[0], "mở trạm xác thực")
     done = st.setdefault("login_done", [])
     for box in boxes:
@@ -283,13 +322,13 @@ def _plan_login(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
         else:
             value, fld = str(trusted.get("member_id") or ""), "member_id"
         if not value:
-            return None
+            return _none(st, 325)
         done.append(_fp(box))
         return _act(box, "fill_ref", f"điền {fld} theo ủy thác", value=value, field=fld)
     region = boxes[0].get("region")
     submit = [r for r in _refs(snap) if r.get("role") == "button" and r.get("region") == region and not CLOSE_RX.search(str(r.get("name", "")))]
     if len(submit) != 1 or st.get("login_submitted"):
-        return None
+        return _none(st, 331)
     st["login_submitted"] = True
     return _act(submit[0], "click_ref", "gửi biểu mẫu xác thực")
 
@@ -374,6 +413,9 @@ def _plan_shelf(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
         # One vision call per round; a round that still lands on an excluded slot has no better answer.
         if st.get("vision_asked", 0) > len(bad_picks):
             return _give_up_lock(st, "công cụ thị giác vẫn chỉ ra ấn bản đã thử sai")
+        # The runtime tool only collects images whose name ends in "vị trí <k>": with fewer it fails the room.
+        if sum(1 for r in refs if r.get("role") == "img" and RUNTIME_SHELF_RX.search(str(r.get("name", "")))) < 3:
+            return _none(st, 418)
         st["vision_asked"] = st.get("vision_asked", 0) + 1
         query = request
         if bad_picks:
@@ -397,7 +439,7 @@ def _plan_shelf(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
             slot = [r for r in refs if r.get("role") == "button" and r.get("region") == shelf[0].get("region")
                     and re.search(rf"\b{pick}\b", str(r.get("name", "")))]
         if len(slot) != 1:
-            return None
+            return _none(st, 442)
         return _act(slot[0], "click_ref", f"rút ấn bản vị trí {pick} theo công cụ thị giác")
 
     code = digit + stamp2
@@ -432,7 +474,7 @@ def _plan_shelf(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, A
     unlock = [r for r in refs if r.get("role") == "button" and cu is not None and r.get("region") == cu.get("region")
               and r["ref"] != cu["ref"] and not WHEEL_RX.search(str(r.get("name", "")))]
     if len(unlock) != 1:
-        return None
+        return _none(st, 477)
     if st.get("unlock_tries", 0) >= MAX_UNLOCK_TRIES:
         return _give_up_lock(st, f"đã thử {MAX_UNLOCK_TRIES} tổ hợp mà ổ khoá vẫn không mở")
     st["unlock_tries"] = st.get("unlock_tries", 0) + 1
@@ -534,7 +576,7 @@ def _decide_option(llm_tools: Mapping[str, Callable[..., Any]], context: str, op
 def _wait(st: dict[str, Any], reason: str) -> Optional[dict[str, Any]]:
     st["waits"] = st.get("waits", 0) + 1
     if st["waits"] > MAX_WAITS:
-        return None  # the page did not change: stop waiting and let the model look
+        return _none(st, 579)  # the page did not change: stop waiting and let the model look
     return {"type": "wait", "reason": reason}
 
 
@@ -576,7 +618,7 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
             st["pkg_choice"] = value
         st["pkg_tries"] = st.get("pkg_tries", 0) + 1
         if not value or st["pkg_tries"] > 3:
-            return None
+            return _none(st, 621)
         return _act(pkg_box, "select_ref", f"quy chế áp dụng: {(rule or value)[:80]}", value=value, field="package")
     if len(boxes) < 2:
         return _wait(st, "chờ cụm điều khiển hiện ô chọn ngăn tủ")
@@ -591,7 +633,7 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
             st["cab_choice"] = value
         st["cab_tries"] = st.get("cab_tries", 0) + 1
         if not value or st["cab_tries"] > 3:
-            return None
+            return _none(st, 636)
         return _act(cab_box, "select_ref", f"ngăn tủ theo quy chế: {value}", value=value, field="cabinet")
     if st.get("confirmed"):
         return _wait(st, "chờ tủ kính mở")
@@ -604,7 +646,7 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
                       labels, "Chọn khung GỬI phương thức và ngăn tủ đã chọn để mở khoá tủ (không phải khung hủy/đổi/hoàn tác).")
         safe = [confirm[int(got[1:]) - 1]] if got else []
     if len(safe) != 1:
-        return None
+        return _none(st, 649)
     st["confirmed"] = True
     return _act(safe[0], "click_ref", "kích hoạt mở khoá tủ kính theo khung đúng")
 
@@ -683,7 +725,7 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
             st["retried"] = True
             return _act(again[0], "click_ref", "Sổ không có biên lai PAID → gửi lại đúng 1 lần", field="pay")
         if again:
-            return None
+            return _none(st, 728)
     if decision == "ABORT_ERROR":
         return {"type": "done", "reason": "verify_outcome yêu cầu dừng"}
 
@@ -695,7 +737,7 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
                         skip=lambda n: bool(cashier) and n in (cashier, st.get("opened_by", {}).get(cashier)))
     stamp = _stamp(memory)
     if not stamp:
-        return None
+        return _none(st, 740)
 
     if not controls:
         if cu is not None and cu.get("region") and _closeup_name(cu) == st.get("cashier_prop"):
@@ -720,7 +762,7 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
                     continue
                 value = next((o for o in opts if o.strip().casefold() == stamp.casefold()), "")
                 if not value:
-                    return None
+                    return _none(st, 765)
                 return _act(r, "select_ref", "mã tem đã xác thực ở phòng kệ ảnh", value=value, field="artifact_stamp")
             if attr == "wallet_source" or re.search(r"ví|nguồn", name, re.I):
                 fld = "wallet_source"
@@ -729,18 +771,18 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
             if fld in filled:
                 continue
             if not opts:
-                return None
+                return _none(st, 774)
             hint = "\n".join(list(snap.get("alerts") or []) + list(st["notes"].values()))
             value = st.get(f"choice_{fld}") or _decide_option(
                 llm_tools, f"Trường «{name}» của biểu mẫu đặt cọc.\n{hint}", opts, f"lựa chọn cho trường «{name}»")
             st[f"choice_{fld}"] = value
             if not value:
-                return None
+                return _none(st, 780)
             return _act(r, "select_ref", f"trường bắt buộc «{name}»", value=value, field=fld)
         if role == "textbox":
             fld = text_fields.get(r["ref"], "")
             if not fld:
-                return None
+                return _none(st, 785)
             if fld in filled:
                 continue
             value = receiver if fld == "receiver" else amount
@@ -752,14 +794,14 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
             return _act(r, "check_ref", f"tích ô bắt buộc «{name}»", field=fld)
 
     if pay is None:
-        return None
+        return _none(st, 797)
     if int(ctx.get("submit_count") or 0) >= 1:
         if decision == "RETRY_SUBMIT_ONCE":
             if st.get("retried"):
-                return None
+                return _none(st, 801)
             st["retried"] = True
         elif decision != "FIX_FORM_AND_RESUBMIT":
-            return None
+            return _none(st, 804)
     clicks = st.get("pay_clicks", 0)
     if clicks >= 3:
         return {"type": "done", "reason": "đã bấm thanh toán quá nhiều lần"}
@@ -772,6 +814,8 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Any,
               llm_tools: Mapping[str, Callable[..., Any]]) -> Optional[dict[str, Any]]:
     """Return the next action for this step, or None to let the chat model decide."""
     st = _state(ctx)
+    st["why"] = ""
+    _LAST["st"] = st
     _record_notes(snapshot, st)
     refs = _refs(snapshot)
 
@@ -799,8 +843,12 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Any,
         # Objects renamed beyond recognition: open each one once; what they show identifies the room.
         action = _explore(snapshot, st)
     else:
+        st["why"] = "unknown"
         action = None  # no structural evidence of which room this is: the model decides
-    return _guard_repeat(st, action)
+    action = _guard_repeat(st, action)
+    if action is None and not st["why"]:
+        st["why"] = "explore-empty"
+    return action
 
 
 def _guard_repeat(st: dict[str, Any], action: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -813,4 +861,13 @@ def _guard_repeat(st: dict[str, Any], action: Optional[dict[str, Any]]) -> Optio
     sig = f"{action['type']}|{name}|{action.get('region', '')}|{action.get('value', '')}"
     counts = st.setdefault("repeat", {})
     counts[sig] = counts.get(sig, 0) + 1
-    return action if counts[sig] <= MAX_REPEAT else None
+    if counts[sig] <= MAX_REPEAT:
+        return action
+    st["why"] = f"repeat:{action['type']}"
+    return None
+
+
+def _none(st: dict[str, Any], site: int) -> None:
+    """Give the step back to the model and remember which branch did (line number in this file)."""
+    st["why"] = f"L{site}"
+    return None
