@@ -51,4 +51,18 @@ def run_agent_step(
         send_image=send_img,
     )
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    # One measured call per step. Invalid output falls back to the runtime.
+    # All valid actions still pass through its deterministic security gate.
+    valid_types = {
+        "click_ref", "fill_ref", "select_ref", "check_ref", "navigate",
+        "visual_triage_shelf", "set_lock_wheels", "request_handoff", "wait", "done",
+    }
+    if not isinstance(parsed, Mapping):
+        return None
+    action_type = parsed.get("type")
+    if not isinstance(action_type, str) or action_type not in valid_types:
+        return None
+    if action_type in {"click_ref", "fill_ref", "select_ref", "check_ref"}:
+        if not (parsed.get("ref") or parsed.get("name")):
+            return None
+    return dict(parsed)

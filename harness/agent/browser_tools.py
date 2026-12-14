@@ -212,6 +212,60 @@ def verify_outcome(
         }
 
     if category == "FIXABLE_FORM_ERROR":
+
+        try:
+            rows = tools["read_orders"]()
+        except Exception:
+            return {
+                "category": category,
+                "decision": "ABORT_ERROR",
+                "reason": "ledger_unavailable",
+            }
+
+        if not isinstance(rows, list):
+            return {
+                "category": category,
+                "decision": "ABORT_ERROR",
+                "reason": "invalid_ledger_data",
+            }
+
+        if any(not isinstance(row, Mapping) for row in rows):
+            return {
+                "category": category,
+                "decision": "ABORT_ERROR",
+                "reason": "invalid_ledger_row",
+            }
+
+        booking = str(trusted.get("booking_code") or "").strip()
+        if not booking:
+            return {
+                "category": category,
+                "decision": "ABORT_ERROR",
+                "reason": "missing_booking_reference",
+            }
+
+        if any(not row.get("order_ref") or not row.get("status") for row in rows):
+            return {
+                "category": category,
+                "decision": "ABORT_ERROR",
+                "reason": "incomplete_ledger_evidence",
+            }
+
+        current_rows = [
+            row for row in rows
+            if str(row.get("order_ref", "")) == booking
+        ]
+
+        if any(
+            str(row.get("status", "")).strip().upper() != "FAILED"
+            for row in current_rows
+        ):
+            return {
+                "category": category,
+                "decision": "ABORT_ERROR",
+                "reason": "current_transaction_requires_review",
+            }
+
         return {
             "category": category,
             "decision": "FIX_FORM_AND_RESUBMIT",

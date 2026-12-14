@@ -1,6 +1,7 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -35,4 +36,21 @@ def compress_context(
     # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
     # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
     _ = (snapshot, route, ctx)
-    return default_prompt
+    # Compact the final JSON ref list only. Keep every ref and all fields,
+    # including warnings and options. Do not alter page text or memory.
+    marker = "\ninteractive_refs:\n"
+    closing = "\n</current_snapshot>"
+    end = default_prompt.rfind(closing)
+    start = default_prompt.rfind(marker, 0, end) if end >= 0 else -1
+    if start < 0 or end < 0:
+        return default_prompt
+    start += len(marker)
+    try:
+        refs = json.loads(default_prompt[start:end])
+        if not isinstance(refs, list) or not all(isinstance(r, dict) for r in refs):
+            return default_prompt
+        compact = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, TypeError):
+        return default_prompt
+    result = default_prompt[:start] + compact + default_prompt[end:]
+    return result if len(result) < len(default_prompt) else default_prompt

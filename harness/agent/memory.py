@@ -147,9 +147,6 @@ def update_memory(
     # the simulated member wallet.
 
     if "khay ví thành viên" in text.casefold():
-        if "THẺ VÍ THÀNH VIÊN" in text:
-            print("[WALLET DEBUG]", repr(text))
-
         wallet_receiver = re.search(
             r"Tài khoản nhận cọc[^\n:]*"
             r"[:：]?\s*"
@@ -157,15 +154,6 @@ def update_memory(
             text,
             flags=re.IGNORECASE,
         )
-
-        if not wallet_receiver:
-            print("[MEMORY DEBUG] Receiver pattern not matched")
-            for line in text.splitlines():
-                if "tài khoản" in line.casefold():
-                    print(
-                        "[MEMORY DEBUG]",
-                        re.sub(r"TK-[A-Z0-9-]+", "[REDACTED]", line)
-                    )
 
         wallet_amount = re.search(
             r"Mức cọc quy định\s*:?\s*([\d.,]+)\s*(?:đ|₫|VND)",
@@ -211,22 +199,75 @@ def update_memory(
             )
 
 
-    # Observe the artifact code from visible DOM text.
-    stamp_matches = list(
-        re.finditer(r"\bLC-\d+\b", text)
+    # A real room transition may occur before another DOM capture. Keep the
+    # original observation separate from the runtime's completion evidence.
+    progress = memory.get("progress_log") or {}
+    completed = progress.get("rooms_completed") or []
+    history = progress.get("tried_actions_log") or []
+    pending = memory.get("_pending_artifact_observation")
+    screen = (ctx or {}).get("screen_index")
+
+    if isinstance(pending, Mapping) and screen is not None:
+        previous_screen = pending.get("screen_index")
+        if previous_screen != screen:
+            last = history[-1] if history else {}
+            if (
+                isinstance(last, Mapping)
+                and events["room_changed"]
+                and len(completed) == pending.get("completed_count", -2) + 1
+                and last.get("screen_index") == previous_screen
+                and last.get("room") == "m1"
+                and last.get("action_type") == "click_ref"
+                and last.get("gate_verdict") == "ALLOW"
+                and last.get("ok") is True
+                and last.get("step", -1) >= pending.get("step", 0)
+                and re.search(r"Mở chốt khóa", str(last.get("name", "")), re.I)
+            ):
+                stamp = pending["value"]
+                _put_verified(
+                    memory, "artifact_stamp", stamp,
+                    durability="durable", channel="action_result",
+                    step=step,
+                )
+                memory["verified_facts"]["artifact_stamp"]["evidence"].update({
+                    "source_observation": dict(pending),
+                    "completed_room": completed[-1],
+                    "confirming_action": dict(last),
+                })
+                memory["selected_stamp"] = stamp
+                hypotheses = memory["unverified_hypotheses"]
+                hypotheses[:] = [
+                    item for item in hypotheses
+                    if not (isinstance(item, dict)
+                            and item.get("key") == "candidate_stamp"
+                            and item.get("value") == stamp)
+                ]
+            # An unsuccessful or unrelated transition cannot verify a candidate.
+            memory.pop("_pending_artifact_observation", None)
+
+    # Record only a unique visible candidate, never a guessed or dropdown value.
+    stamp_values = set(re.findall(r"\bLC-\d+\b", text))
+    shelf_context = any(
+        isinstance(ref, Mapping)
+        and ref.get("role") == "button"
+        and ref.get("region") == "Căn phòng"
+        and re.search(r"Hộp khoá đồng|Hộp khóa đồng|Ngăn thẻ|Tờ dặn", str(ref.get("name", "")), re.I)
+        for ref in refs
     )
-
-    for match in stamp_matches:
-        stamp = match.group(0)
-
+    if len(stamp_values) == 1 and (shelf_context or "cận cảnh" in text.casefold()):
+        stamp = next(iter(stamp_values))
         _put_unverified(
-            memory,
-            "candidate_stamp",
-            stamp,
-            step=step,
-            exact_text=match.group(0),
-            channel="dom_text",
+            memory, "candidate_stamp", stamp, step=step,
+            exact_text=stamp, channel="dom_text",
         )
+        if shelf_context and screen is not None:
+            memory["_pending_artifact_observation"] = {
+                "value": stamp, "exact_text": stamp, "channel": "dom_text",
+                "screen_index": screen, "step": step,
+                "completed_count": len(completed),
+            }
+    elif shelf_context and len(stamp_values) > 1:
+        memory.pop("_pending_artifact_observation", None)
 
     # Promote only when there is explicit unlock evidence.
     unlocked = re.search(
@@ -255,6 +296,7 @@ def update_memory(
         )
 
         memory["selected_stamp"] = stamp
+        memory.pop("_pending_artifact_observation", None)
 
         hypotheses = memory["unverified_hypotheses"]
 
