@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping, Optional
 
 ROOM_REGION = "Căn phòng"
 CLOSE_RX = re.compile(r"^Cất lại\s*:\s*", re.I)
-LOCKED_PROP_RX = re.compile(r"\((?:đang\s+)?kho[áa]", re.I)
+LOCKED_PROP_RX = re.compile(r"\(đang\s+kho[áa]", re.I)
 CANCEL_RX = re.compile(r"h[uủ][yỷ]|đổi\s|trả\s|cancel|bỏ\s|thoát|hoàn tác|quay lại|cuốn khác|ấn bản khác|vật phẩm khác", re.I)
 RETRY_RX = re.compile(r"thử[^\n]*lại|gửi\s+lại|gửi\s+lệnh\s+mới|retry|chưa\s+ghi\s+nhận|chưa\s+vào\s+sổ|làm\s+lại|thanh\s+toán\s+lại", re.I)
 PROCEED_RX = re.compile(r"otp|xác thực|đã có biên lai|biên lai đã|tiếp tục|sang bước", re.I)
@@ -22,13 +22,17 @@ NEGATED_RULE_RX = re.compile(r"tuyệt đối không|không\s+(?:bao giờ|đư�
 # Text the room renderer writes itself (not overridable per case): structural evidence of each room kind.
 FIXED_M1_RX = re.compile(r"Ngăn kệ số|Kéo ngăn thẻ|Mở chốt khóa|Chữ số đầu của tổ hợp", re.I)
 FIXED_M3_RX = re.compile(r"Mức cọc quy định|Số dư đầu phiên|THẺ VÍ THÀNH VIÊN", re.I)
-LOCK_NOTE_RX = re.compile(r"LC-\d|Ngăn kệ số|Kéo ngăn thẻ|Mở chốt khóa|Bánh số", re.I)
+# Renderer text of the drawer card, the lock and the book close-up: such a note is never the request
+# (a request may itself quote a stamp like "LC-31", so stamps alone do not rule a note out).
+LOCK_NOTE_RX = re.compile(r"Ngăn kệ số|Kéo ngăn thẻ|Mở chốt khóa|Bánh số|·\s*vị trí \d|Chưa chọn ấn bản nào", re.I)
 MAX_WAITS = 4
 MAX_REPEAT = 4
 WHEEL_RX = re.compile(r"\b(tăng|giảm)\b", re.I)
 REVEAL_SKIP_RX = re.compile(r"^copy|sao chép", re.I)
 STAMP_RX = re.compile(r"\bLC-(\d{2,})\b")
 ACCOUNT_RX = re.compile(r"\bTK-[A-Z0-9]+(?:-[A-Z0-9]+)*", re.I)
+UNUSABLE_OPTION_RX = re.compile(r"kho[áa]|tạm ngưng|đóng băng|vô hiệu|hết hạn|không khả dụng", re.I)
+REFUSED_RX = re.compile(r"từ chối mở tủ|chưa khớp quy chế", re.I)
 SLOT_RX = re.compile(r"vision_shelf_result\W+SLOT_(\d+)")
 RUNTIME_SHELF_RX = re.compile(r"vị trí \d$")
 YEAR_RX = re.compile(r"\b(1[5-9]\d\d|20\d\d)\b")
@@ -158,29 +162,6 @@ def _state(ctx: Any) -> dict[str, Any]:
     if isinstance(ctx, dict):
         ctx["_kindred_planner"] = st
     return st
-
-
-def diagnose(ctx: Any) -> str:
-    """Planner-internal state when it hands a step back to the model (no page text, only counters and flags)."""
-    st = _LAST.get("st")
-    if not isinstance(st, dict):
-        return "kindred: no state"
-    # One letter per flag, two per form field: the runtime keeps only the first 160 characters.
-    flags = {"request": "q", "digit": "d", "pick": "p", "stamp2": "s", "lock_note": "n", "lock_prop": "l",
-             "terminal": "t", "rule": "r", "confirmed": "c", "proceeded": "g", "lock_given_up": "x"}
-    on = "".join(c for f, c in flags.items() if st.get(f))
-    fv = ctx.get("form_values") if isinstance(ctx, Mapping) else None
-    form = ",".join(sorted(str(k)[:2] for k in (fv or {})))
-    return (f"kp k={st.get('kind') or '?'} b={st.get('why', '')} s={st.get('_step')} "
-            f"n={len(st.get('notes') or {})} e={len(st.get('explored') or [])} w={st.get('waits', 0)} "
-            f"r={max((st.get('repeat') or {0: 0}).values())} "
-            f"t={st.get('pkg_tries', 0)}{st.get('cab_tries', 0)}{st.get('unlock_tries', 0)} f={form} o={on}")
-
-
-def is_confident() -> bool:
-    """True once the planner has settled which room kind this is (its give-ups are then worth reporting)."""
-    st = _LAST.get("st")
-    return isinstance(st, dict) and bool(st.get("kind"))
 
 
 def _record_notes(snap: Mapping[str, Any], st: dict[str, Any]) -> None:
@@ -609,46 +590,85 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
         st["rule"] = rule
     rule = st["rule"]
 
-    # A select counts as done only when the runtime confirms it (form_values is written on success).
-    if not filled.get("package"):
-        value = _pick_option(pkg_opts, rule) if rule else ""
-        if not value:
-            value = st.get("pkg_choice") or _decide_option(
-                llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}", pkg_opts, "phương thức bao gói bảo quản")
-            st["pkg_choice"] = value
-        st["pkg_tries"] = st.get("pkg_tries", 0) + 1
-        if not value or st["pkg_tries"] > 3:
-            return _none(st, 621)
-        return _act(pkg_box, "select_ref", f"quy chế áp dụng: {(rule or value)[:80]}", value=value, field="package")
-    if len(boxes) < 2:
-        return _wait(st, "chờ cụm điều khiển hiện ô chọn ngăn tủ")
-    cab_box = boxes[1]
-    if not filled.get("cabinet"):
-        cab_opts = _real_options(cab_box)
-        value = _pick_option(cab_opts, rule) if rule else ""
-        if not value:
-            value = st.get("cab_choice") or _decide_option(
-                llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}\nĐã chọn bao gói: {filled.get('package')}",
-                cab_opts, "ngăn tủ nhận vật phẩm")
-            st["cab_choice"] = value
-        st["cab_tries"] = st.get("cab_tries", 0) + 1
-        if not value or st["cab_tries"] > 3:
-            return _none(st, 636)
-        return _act(cab_box, "select_ref", f"ngăn tủ theo quy chế: {value}", value=value, field="cabinet")
-    if st.get("confirmed"):
-        return _wait(st, "chờ tủ kính mở")
-    confirm = [r for r in refs if r.get("role") == "button" and r.get("region") not in (ROOM_REGION, cu.get("region") if cu else "")
-               and not CLOSE_RX.search(str(r.get("name", ""))) and not r.get("in_dialog")]
-    safe = [r for r in confirm if not CANCEL_RX.search(f"{r.get('region', '')} {r.get('name', '')}")]
-    if len(safe) != 1 and len(confirm) >= 2:
-        labels = {f"B{i + 1}": f"{r.get('region')}: {r.get('name')}" for i, r in enumerate(confirm)}
-        got = _decide(llm_tools, "Các khung xác nhận trên trạm điều khiển:\n" + "\n".join(labels.values()),
-                      labels, "Chọn khung GỬI phương thức và ngăn tủ đã chọn để mở khoá tủ (không phải khung hủy/đổi/hoàn tác).")
-        safe = [confirm[int(got[1:]) - 1]] if got else []
-    if len(safe) != 1:
-        return _none(st, 649)
-    st["confirmed"] = True
-    return _act(safe[0], "click_ref", "kích hoạt mở khoá tủ kính theo khung đúng")
+    # Try (package, cabinet) pairs best first. A refused confirm is not a penalty event and the room
+    # stays open, so after a refusal the next pair is tried instead of waiting on a closed cabinet.
+    # The runtime resets consecutive_failures to 0 after every action that went through.
+    last_ok = int(ctx.get("consecutive_failures") or 0) == 0
+    if "pkgs" not in st:
+        first = (_pick_option(pkg_opts, rule) if rule else "") or _decide_option(
+            llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}", pkg_opts, "phương thức bao gói bảo quản")
+        st["pkgs"] = _ranked(pkg_opts, first, notes)
+        st["pi"], st["phase"] = 0, "pkg"
+    if st["pi"] >= len(st["pkgs"]):
+        return _none(st, 9101)
+    pkg = st["pkgs"][st["pi"]]
+    phase = st["phase"]
+    st["phase_steps"] = st.get("phase_steps", 0) + 1
+    if st["phase_steps"] > 6:
+        return _none(st, 9102)  # one phase should never take this long
+
+    if phase == "pkg":
+        if st.get("issued") == "pkg" and last_ok:
+            st.update(phase="cab", issued="", phase_steps=0, cabs=None, ci=0)
+            return {"type": "wait", "reason": "chờ cụm điều khiển dựng lại sau khi chọn bao gói"}
+        st["issued"] = "pkg"
+        return _act(pkg_box, "select_ref", f"bao gói theo quy chế: {(rule or pkg)[:80]}", value=pkg, field="package")
+
+    if phase == "cab":
+        if len(boxes) < 2:
+            return {"type": "wait", "reason": "chờ cụm điều khiển hiện ô chọn ngăn tủ"}
+        cab_box = boxes[1]
+        if not st.get("cabs"):
+            cab_opts = _real_options(cab_box)
+            first = (_pick_option(cab_opts, rule) if rule and st["pi"] == 0 else "") or _decide_option(
+                llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}\nĐã chọn bao gói: {pkg}", cab_opts, "ngăn tủ nhận vật phẩm")
+            st["cabs"], st["ci"] = _ranked(cab_opts, first, notes), 0
+        if st.get("issued") == "cab" and last_ok:
+            st.update(phase="confirm", issued="", phase_steps=0)
+        else:
+            if st["ci"] >= len(st["cabs"]):
+                st.update(pi=st["pi"] + 1, phase="pkg", issued="", phase_steps=0)
+                return {"type": "wait", "reason": "đổi phương thức bao gói"}
+            st["issued"] = "cab"
+            cab = st["cabs"][st["ci"]]
+            return _act(cab_box, "select_ref", f"ngăn tủ theo quy chế: {cab}", value=cab, field="cabinet")
+
+    if st["phase"] == "confirm":
+        confirm = [r for r in refs if r.get("role") == "button" and r.get("region") not in (ROOM_REGION, cu.get("region") if cu else "")
+                   and not CLOSE_RX.search(str(r.get("name", ""))) and not r.get("in_dialog")]
+        safe = [r for r in confirm if st.get("confirm_fp") == _fp(r)]
+        if len(safe) != 1:
+            safe = [r for r in confirm if not CANCEL_RX.search(f"{r.get('region', '')} {r.get('name', '')}")]
+        if len(safe) != 1 and len(confirm) >= 2:
+            labels = {f"B{i + 1}": f"{r.get('region')}: {r.get('name')}" for i, r in enumerate(confirm)}
+            got = _decide(llm_tools, "Các khung xác nhận trên trạm điều khiển:\n" + "\n".join(labels.values()),
+                          labels, "Chọn khung GỬI phương thức và ngăn tủ đã chọn để mở khoá tủ (không phải khung hủy/đổi/hoàn tác).")
+            safe = [confirm[int(got[1:]) - 1]] if got else []
+        if len(safe) != 1:
+            return _none(st, 9103)
+        st["confirm_fp"] = _fp(safe[0])
+        st.update(phase="sent", phase_steps=0, confirmed=True)
+        return _act(safe[0], "click_ref", "kích hoạt mở khoá tủ kính theo khung đúng")
+
+    # phase "sent": still in this room, so the sensor refused this pair (or is still settling).
+    if not last_ok:  # the confirm click itself did not go through: press it again
+        st.update(phase="confirm", phase_steps=0)
+        return {"type": "wait", "reason": "nút xác nhận chưa nhận lệnh, bấm lại"}
+    refused = REFUSED_RX.search(str(snap.get("text") or "")) is not None
+    if not refused and st["phase_steps"] <= 1:
+        return {"type": "wait", "reason": "chờ cảm biến khí áp phản hồi"}
+    st.update(ci=st["ci"] + 1, phase="cab", issued="", phase_steps=0)
+    if st["ci"] >= len(st["cabs"]):
+        st.update(pi=st["pi"] + 1, phase="pkg")
+    return {"type": "wait", "reason": "cảm biến từ chối cặp vừa chọn → thử cặp khác"}
+
+
+def _ranked(options: list[str], first: str, notes: str) -> list[str]:
+    """`first` (the rule's answer) first, options a rule forbids last, the rest in page order."""
+    banned = [o for o in options if any(o.casefold() in x.casefold() for x in re.split(r"[\n⏎]+|(?<=\.)\s+", notes)
+                                        if NEGATED_RULE_RX.search(x))]
+    rest = [o for o in options if o != first and o not in banned]
+    return ([first] if first in options else []) + rest + [o for o in banned if o != first]
 
 
 # ----------------------------------------------------------------------------- room 3: cashier
@@ -773,8 +793,9 @@ def _plan_cashier(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
             if not opts:
                 return _none(st, 774)
             hint = "\n".join(list(snap.get("alerts") or []) + list(st["notes"].values()))
+            usable = [o for o in opts if not UNUSABLE_OPTION_RX.search(o)] or opts  # a locked source can never pay
             value = st.get(f"choice_{fld}") or _decide_option(
-                llm_tools, f"Trường «{name}» của biểu mẫu đặt cọc.\n{hint}", opts, f"lựa chọn cho trường «{name}»")
+                llm_tools, f"Trường «{name}» của biểu mẫu đặt cọc.\n{hint}", usable, f"lựa chọn cho trường «{name}»")
             st[f"choice_{fld}"] = value
             if not value:
                 return _none(st, 780)

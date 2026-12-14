@@ -166,24 +166,33 @@ def update_memory(
             flags=re.IGNORECASE,
         )
 
+        keep_case = False
         if not wallet_receiver:
-            # The receiver label can be renamed per case, but the wallet card always lists the
-            # account right before its fixed "Mức cọc quy định" row (value followed by a Copy button).
+            # The receiver label and the account format can change per case, but the wallet card
+            # always lists the account on the line right before its fixed "Mức cọc quy định" row
+            # (the value, then its Copy button inline or on its own line). Keep it exactly as shown.
             wallet_receiver = re.search(
-                r"\n\s*([A-Z0-9]+(?:-[A-Z0-9]+)+)\s*(?:Copy)?\s*\n\s*Mức cọc quy định",
+                r"\n[ \t]*([^\n]*?\S)[ \t]*(?:\n?[ \t]*Copy)?[ \t]*\n\s*Mức cọc quy định",
                 text,
             )
+            keep_case = True
 
         if wallet_receiver:
             receiver = wallet_receiver.group(1).strip()
 
             # Remove the UI Copy button text attached to the value.
             receiver = re.sub(
-                r"Copy$",
+                r"\s*Copy$",
                 "",
                 receiver,
                 flags=re.IGNORECASE,
-            ).strip().upper()
+            ).strip()
+            if not keep_case:
+                receiver = receiver.upper()
+            if not receiver or receiver.casefold() == "copy":
+                wallet_receiver = None
+
+        if wallet_receiver:
 
             _put_verified(
                 memory,

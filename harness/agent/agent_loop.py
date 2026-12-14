@@ -5,7 +5,7 @@ from typing import Any, Callable, Mapping
 
 import re
 
-from harness.agent.kindred_planner import _LAST, diagnose, is_confident, plan_step
+from harness.agent.kindred_planner import plan_step
 from harness.runtime.types import Snapshot, StepContext
 
 # The runtime shelf tool only collects images whose name ends in "vị trí <k>".
@@ -53,42 +53,6 @@ def _lamp_action(snapshot: Snapshot) -> dict[str, str] | None:
     }
 
 
-# TEMPORARY diagnostic build for one hidden-case trial (revert before the official submission).
-# The trial report only shows, per room, the outcome and the step count. When the planner gives up,
-# this build makes no model call: it waits until step 34 + <branch index> and then stops, so the
-# step count names the planner branch that gave up. A room that still runs 60 steps at full model
-# cost means this code was not the one driving the run.
-DIAG_MODE = True
-_DIAG_CODES = ["exc", "unknown", "explore-empty", "repeat:click_ref", "repeat:fill_ref", "repeat:select_ref",
-               "repeat:check_ref"] + [f"L{n}" for n in (311, 325, 331, 418, 442, 477, 579, 621, 636, 649, 728,
-                                                         740, 765, 774, 780, 785, 797, 801, 804)]
-_DIAG_TARGET: dict[tuple[str, str, str], int] = {}
-
-
-def _diag_step(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext,
-               llm_tools: Mapping[str, Callable[..., Any]]) -> dict[str, Any]:
-    get = ctx.get if isinstance(ctx, Mapping) else (lambda *_: None)
-    key = (str(get("case_id") or ""), str(get("run_index") or ""), str(get("screen_index") or ""))
-    step = int(get("step_index") or 0) if str(get("step_index") or "0").isdigit() else 0
-    target = _DIAG_TARGET.get(key)
-    if target is not None and step <= 1:
-        _DIAG_TARGET.pop(key, None)  # a new run reuses the key
-        target = None
-    if target is None:
-        try:
-            planned = plan_step(snapshot, route, ctx, llm_tools)
-            why = "" if planned else str((_LAST.get("st") or {}).get("why") or "")
-        except Exception:  # noqa: BLE001
-            planned, why = None, "exc"
-        if isinstance(planned, Mapping) and planned.get("type"):
-            return dict(planned)
-        idx = _DIAG_CODES.index(why) if why in _DIAG_CODES else 2
-        target = _DIAG_TARGET[key] = 34 + idx
-    if step < target:
-        return {"type": "wait", "reason": f"chẩn đoán: chờ tới bước {target}"}
-    return {"type": "done", "reason": f"chẩn đoán: planner dừng ở nhánh {target - 34}"}
-
-
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -121,18 +85,12 @@ def run_agent_step(
     # Deterministic planner first: page structure + verified memory decide most steps with no
     # chat call; it only spends a cheap `call_decision` when a rule must be interpreted. It returns
     # None when unsure (unknown room, failed unlock...), and only then do we pay for the chat call below.
-    # A planner exception is not caught here: the runtime logs it as a code warning and makes its one
-    # standard model call for this step, so the run goes on and the error stays visible in the report.
-    if DIAG_MODE:
-        return _diag_step(snapshot, route, ctx, llm_tools)
-    planned = plan_step(snapshot, route, ctx, llm_tools)
+    try:
+        planned = plan_step(snapshot, route, ctx, llm_tools)
+    except Exception:  # noqa: BLE001 - a planner bug must never stop the run; fall back to the model
+        planned = None
     if isinstance(planned, Mapping) and planned.get("type"):
         return dict(planned)
-    if is_confident():
-        # The planner knows the room but has no safe next action. Raising hands this step to the
-        # runtime's standard model call (same cost as call_chat below) and records which planner
-        # branch gave up, using only internal counters and flags (no page text).
-        raise RuntimeError(diagnose(ctx))
     # Fallback path only (planner was unsure): before paying for a chat call, turn on the shelf
     # lamp when the shelf images are not visible yet.
     refs = snapshot.get("refs") or []
