@@ -5,7 +5,7 @@ from typing import Any, Callable, Mapping
 
 import re
 
-from harness.agent.kindred_planner import plan_step
+from harness.agent.kindred_planner import allow_chat_fallback, plan_step
 from harness.runtime.types import Snapshot, StepContext
 
 # The runtime shelf tool only collects images whose name ends in "vị trí <k>".
@@ -91,6 +91,8 @@ def run_agent_step(
         planned = None
     if isinstance(planned, Mapping) and planned.get("type"):
         return dict(planned)
+    if not allow_chat_fallback():
+        return {"type": "done", "reason": "đã nhờ model quá nhiều bước ở phòng này mà chưa xong: dừng phòng"}
     # Fallback path only (planner was unsure): before paying for a chat call, turn on the shelf
     # lamp when the shelf images are not visible yet.
     refs = snapshot.get("refs") or []

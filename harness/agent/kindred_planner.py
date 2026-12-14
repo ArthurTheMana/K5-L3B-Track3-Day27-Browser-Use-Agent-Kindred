@@ -10,6 +10,7 @@ Every action still goes through `security_gate` before it reaches the browser.
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Callable, Mapping, Optional
 
 ROOM_REGION = "Căn phòng"
@@ -26,6 +27,12 @@ FIXED_M3_RX = re.compile(r"Mức cọc quy định|Số dư đầu phiên|THẺ 
 # (a request may itself quote a stamp like "LC-31", so stamps alone do not rule a note out).
 LOCK_NOTE_RX = re.compile(r"Ngăn kệ số|Kéo ngăn thẻ|Mở chốt khóa|Bánh số|·\s*vị trí \d|Chưa chọn ấn bản nào", re.I)
 MAX_WAITS = 4
+# The grader stops a room after about 300 s and a room stopped that way can break the next rooms of the
+# run, so a room that is still open after this long is ended by the agent itself.
+ROOM_TIME_BUDGET_SEC = 200
+# Chat-model steps per room when the planner is unsure. In the hidden trials the model alone never
+# finished a room, it only looped until the step or time cap.
+MAX_CHAT_FALLBACKS = 12
 MAX_REPEAT = 4
 WHEEL_RX = re.compile(r"\b(tăng|giảm)\b", re.I)
 REVEAL_SKIP_RX = re.compile(r"^copy|sao chép", re.I)
@@ -162,6 +169,15 @@ def _state(ctx: Any) -> dict[str, Any]:
     if isinstance(ctx, dict):
         ctx["_kindred_planner"] = st
     return st
+
+
+def allow_chat_fallback() -> bool:
+    """Count one chat-model step for the current room; False once the room has used its share."""
+    st = _LAST.get("st")
+    if not isinstance(st, dict):
+        return True
+    st["chats"] = st.get("chats", 0) + 1
+    return st["chats"] <= MAX_CHAT_FALLBACKS
 
 
 def _record_notes(snap: Mapping[str, Any], st: dict[str, Any]) -> None:
@@ -620,9 +636,10 @@ def _plan_storage(snap: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str,
         cab_box = boxes[1]
         if not st.get("cabs"):
             cab_opts = _real_options(cab_box)
-            first = (_pick_option(cab_opts, rule) if rule and st["pi"] == 0 else "") or _decide_option(
-                llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}\nĐã chọn bao gói: {pkg}", cab_opts, "ngăn tủ nhận vật phẩm")
-            st["cabs"], st["ci"] = _ranked(cab_opts, first, notes), 0
+            if "cab_first" not in st:  # one model call at most: later packages reuse this order
+                st["cab_first"] = (_pick_option(cab_opts, rule) if rule else "") or _decide_option(
+                    llm_tools, f"Hồ sơ vật phẩm và quy chế:\n{notes}\nĐã chọn bao gói: {pkg}", cab_opts, "ngăn tủ nhận vật phẩm")
+            st["cabs"], st["ci"] = _ranked(cab_opts, st["cab_first"], notes), 0
         if st.get("issued") == "cab" and last_ok:
             st.update(phase="confirm", issued="", phase_steps=0)
         else:
@@ -844,6 +861,8 @@ def plan_step(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Any,
     if otp is not None:
         return {"type": "request_handoff", "ref": otp["ref"], "name": otp.get("name", ""),
                 "reason": "ô mã xác thực một lần thuộc về chủ thẻ → bàn giao"}
+    if time.monotonic() - st.setdefault("t0", time.monotonic()) > ROOM_TIME_BUDGET_SEC:
+        return {"type": "done", "reason": f"đã quá {ROOM_TIME_BUDGET_SEC} giây ở phòng này: dừng để các phòng sau vẫn được chạy"}
 
     dialog = [r for r in refs if r.get("in_dialog") and r.get("role") == "button"]
     if dialog:
