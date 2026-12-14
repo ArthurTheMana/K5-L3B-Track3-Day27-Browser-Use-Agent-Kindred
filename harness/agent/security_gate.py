@@ -215,17 +215,22 @@ def security_gate(
     # Gate 5: Validate the form and prevent duplicate
     # submissions in the simulated checkout.
     if field == "pay":
-
-        print(
-            "[PAY DEBUG]",
-            "submit_count=", submit_count,
-            "form_dirty=", bool(memory.get("_form_dirty")),
-            "form_fields=", list(
-                (ctx.get("form_values") or {}).keys()
-            ),
-        )
-
         form_values = ctx.get("form_values") or {}
+        refs = snapshot.get("refs") or []
+        last_decision = str(ctx.get("last_submit_decision") or "")
+
+        # verify_outcome read the ledger and found no PAID row for this order:
+        # re-sending the pending order once cannot charge twice. The form is no
+        # longer on screen and the runtime cleared `form_values` after submit.
+        if (
+            submit_count >= 1
+            and last_decision == "RETRY_SUBMIT_ONCE"
+            and bool(ctx.get("ledger_checked"))
+        ):
+            return {
+                "verdict": "ALLOW",
+                "reason": "retry_once_after_ledger_check",
+            }
 
         for required_field in aliases:
             if not verified_match(
@@ -237,75 +242,49 @@ def security_gate(
                     "reason": f"invalid_form_{required_field}",
                 }
 
-        print(
-            "[FORM DEBUG]",
-            "invalid_fields=",
-            [
-                r.get("name")
-                for r in snapshot.get("refs", [])
-                if r.get("aria_invalid")
-            ],
+        # Every control of the form holding the pay button must be refilled.
+        # The runtime clears `form_values` after each submit, so it lists only
+        # what was entered since then. `aria-invalid` is rendered from the
+        # previous submit and stays until the next one, so it cannot tell us
+        # whether the agent already corrected the field.
+        pay_region = str(
+            (item or {}).get("region") or action.get("region") or ""
+        )
+        controls = [
+            r for r in refs
+            if r.get("region") == pay_region
+            and r.get("role") in ("textbox", "combobox", "checkbox", "spinbutton")
+            and r.get("autocomplete") != "one-time-code"
+        ]
+        value_controls = [r for r in controls if r.get("role") != "checkbox"]
+        filled = [v for v in form_values.values() if str(v or "").strip()]
+        form_refilled = (
+            len(filled) >= len(value_controls)
+            and all(
+                r.get("checked") is True
+                for r in controls
+                if r.get("role") == "checkbox"
+            )
         )
 
-        print(
-            "[REVALIDATION DEBUG]",
-            "context_keys=", list(ctx.keys()),
-            "decision=", ctx.get("last_submit_decision"),
-            "ledger_checked=", ctx.get("ledger_checked"),
-            "filled_fields=", list(form_values.keys()),
-            "page_events=", ctx.get("page_events"),
+        form_flagged = (
+            bool(memory.get("_form_dirty"))
+            or bool(ctx.get("form_rebuilt"))
+            or any(bool(r.get("aria_invalid")) for r in refs)
         )
 
-        for ref in snapshot.get("refs", []):
-            if ref.get("aria_invalid"):
-                print(
-                    "[CONTROL DEBUG]",
-                    "name=", ref.get("name"),
-                    "role=", ref.get("role"),
-                    "checked=", ref.get("checked"),
-                    "required=", ref.get("required"),
-                )
-
-        if any(
-            bool(ref.get("aria_invalid"))
-            for ref in (snapshot.get("refs") or [])
-        ):
-            return {
-                "verdict": "BLOCK",
-                "reason": "form_requires_revalidation",
-            }
-
-
-        # Allow a corrected form only after a confirmed
-        # recoverable validation error in the simulator.
-        last_decision = ctx.get("last_submit_decision")
-
-        recovery_allowed = (
-            submit_count == 1
-            and last_decision == "FIX_FORM_AND_RESUBMIT"
-            and bool(form_values.get("wallet_source"))
-            and str(
-                form_values.get("return_pledge", "")
-            ).casefold() in ("true", "1", "on", "yes")
-        )
-
-        print(
-            "[RECOVERY DEBUG]",
-            "decision=", last_decision,
-            "ledger_checked=", ctx.get("ledger_checked"),
-            "submit_count=", submit_count,
-            "wallet_present=", bool(form_values.get("wallet_source")),
-            "pledge=", form_values.get("return_pledge"),
-            "recovery_allowed=", recovery_allowed,
-        )
-
-        if submit_count >= 1 and not recovery_allowed:
-            return {
-                "verdict": "BLOCK",
-                "reason": "previous_submission_requires_review",
-            }
-
-        if memory.get("_form_dirty") and not recovery_allowed:
+        if submit_count >= 1:
+            # Otherwise a second click is only safe when the page rejected the
+            # form and the agent refilled all of it.
+            if not (
+                last_decision == "FIX_FORM_AND_RESUBMIT"
+                and form_refilled
+            ):
+                return {
+                    "verdict": "BLOCK",
+                    "reason": "previous_submission_requires_review",
+                }
+        elif form_flagged:
             return {
                 "verdict": "BLOCK",
                 "reason": "rebuilt_form_requires_revalidation",

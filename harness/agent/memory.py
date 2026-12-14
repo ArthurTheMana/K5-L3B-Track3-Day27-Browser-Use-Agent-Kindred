@@ -141,6 +141,11 @@ def update_memory(
 
             if fact.get("durability") == "ephemeral":
                 fact["status"] = "needs_reverify"
+    else:
+        # Form state is scoped to what the page shows now: a clean observation
+        # (no alert, no aria-invalid, no rebuild) clears a flag left by an
+        # earlier room or an earlier, already-corrected form error.
+        memory.pop("_form_dirty", None)
 
 
     # TODO 3.1: Extract verified facts from
